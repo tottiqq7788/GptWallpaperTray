@@ -3,15 +3,15 @@
 
 A Windows tray application that periodically:
 
-1. Generates a wallpaper image by calling the oc-gpt-image2 skill
-   (`E:\\share\\.totti\\skill\\oc-gpt-image2\\scripts\\batch_generate.py`)
-   with a user-configured prompt.
+1. Generates a wallpaper image by calling the OpenAI Images API
+   (e.g. ``gpt-image-2``) with a user-configured prompt.
 2. Sets the freshly generated image as the desktop wallpaper.
 3. Saves a copy of the wallpaper into a user-chosen folder.
 
 UI flow:
 - App starts -> tray icon appears in the bottom-right corner.
-- Click the tray icon -> the config window opens (cron / prompt / save path).
+- Click the tray icon -> the config window opens (cron / prompt / save
+  path / wallpaper style / OpenAI key + size + quality).
 - Click "Save & Hide" -> config is persisted, schedule is rebuilt, window
   is hidden back into the tray.
 - Right-click tray for menu: Open / Run Now / Quit.
@@ -21,21 +21,17 @@ This single file is self-contained so PyInstaller can ship it as one .exe.
 
 from __future__ import annotations
 
+import base64
 import ctypes
-import importlib.util
 import json
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
 import threading
-import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 from PIL import Image, ImageDraw
 import pystray
@@ -44,17 +40,31 @@ from apscheduler.triggers.cron import CronTrigger
 
 
 APP_NAME = "GptWallpaperTray"
-OC_SKILL_BATCH = Path(r"E:\share\.totti\skill\oc-gpt-image2\scripts\batch_generate.py")
 
 DEFAULT_PROMPT = (
-    "动漫风格、激烈打斗、强烈动态线条；电影感构图，画面比例严格 16:9（1920x1080），"
+    "动漫风格、激烈打斗、强烈动态线条；电影感构图，画面比例 16:9，"
     "无水印、无文字。"
 )
 DEFAULT_CRON = "0 9 * * *"  # Every day at 09:00.
 DEFAULT_SAVE_DIR = str(Path.home() / "Pictures" / APP_NAME)
-DEFAULT_CHROME_PROFILE = str(
-    Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / APP_NAME / "chrome-profile"
-)
+
+# OpenAI Images API supported sizes (as of gpt-image-2):
+#   1024x1024 (square) / 1536x1024 (landscape) / 1024x1536 (portrait)
+# 1536x1024 is the closest to 16:9 wallpaper aspect.
+OPENAI_SIZES = ["1024x1024", "1536x1024", "1024x1536"]
+OPENAI_QUALITIES = ["low", "medium", "high"]
+DEFAULT_OPENAI_MODEL = "gpt-image-2"
+DEFAULT_OPENAI_SIZE = "1536x1024"
+DEFAULT_OPENAI_QUALITY = "high"
+DEFAULT_OPENAI_TIMEOUT = 300  # seconds; image gen can take 1-2 min
+
+PROXY_TYPES = ["SOCKS5", "HTTP", "HTTPS"]
+DEFAULT_PROXY_TYPE = "SOCKS5"
+DEFAULT_PROXY_HOST = "127.0.0.1"
+DEFAULT_PROXY_PORT = 7897  # Clash Verge Rev 默认 mixed-port，非 7987
+
+WALLPAPER_TARGET_W = 1920
+WALLPAPER_TARGET_H = 1080
 
 
 # ---------------------------------------------------------------------------
@@ -78,8 +88,14 @@ def _default_config() -> dict:
         "prompt": DEFAULT_PROMPT,
         "save_dir": DEFAULT_SAVE_DIR,
         "wallpaper_style": "fill",
-        "silent": True,
-        "chrome_user_data_dir": DEFAULT_CHROME_PROFILE,
+        "openai_api_key": "",
+        "openai_model": DEFAULT_OPENAI_MODEL,
+        "openai_size": DEFAULT_OPENAI_SIZE,
+        "openai_quality": DEFAULT_OPENAI_QUALITY,
+        "proxy_enabled": True,
+        "proxy_type": DEFAULT_PROXY_TYPE,
+        "proxy_host": DEFAULT_PROXY_HOST,
+        "proxy_port": DEFAULT_PROXY_PORT,
     }
 
 
@@ -149,115 +165,205 @@ def set_wallpaper(image_path: str | os.PathLike, style: str = "fill") -> None:
 
 
 # ---------------------------------------------------------------------------
-# oc-gpt-image2 skill loader (dynamic import by absolute path)
+# OpenAI image generation
 # ---------------------------------------------------------------------------
 
-_BG_MODULE_CACHE: Any = None
+def _build_proxy_url(proxy_type: str, host: str, port: int) -> str:
+    """Build a proxy URL for httpx, e.g. ``socks5://127.0.0.1:7987``."""
+    scheme = (proxy_type or DEFAULT_PROXY_TYPE).strip().lower()
+    if scheme not in ("socks5", "http", "https"):
+        raise ValueError(f"不支持的代理类型: {proxy_type}")
+    host = (host or DEFAULT_PROXY_HOST).strip()
+    if not host:
+        raise ValueError("代理主机为空")
+    return f"{scheme}://{host}:{int(port)}"
 
 
-def _load_batch_generate() -> Optional[Callable]:
-    """Dynamically import `batch_generate` from the oc-gpt-image2 skill."""
-    global _BG_MODULE_CACHE
-    if _BG_MODULE_CACHE is not None:
-        return getattr(_BG_MODULE_CACHE, "batch_generate", None)
-    if not OC_SKILL_BATCH.exists():
-        return None
-    spec = importlib.util.spec_from_file_location("oc_batch_generate", str(OC_SKILL_BATCH))
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
+def _verify_proxy(proxy_url: str) -> Optional[str]:
+    """Quick connectivity check. Returns an error message, or None if OK."""
+    import httpx
+
     try:
-        spec.loader.exec_module(mod)
-    except Exception as exc:
-        print(f"[loader] failed to import batch_generate: {exc}", file=sys.stderr)
+        with httpx.Client(proxy=proxy_url, timeout=8.0) as client:
+            client.get("https://www.google.com/generate_204")
         return None
-    _BG_MODULE_CACHE = mod
-    return getattr(mod, "batch_generate", None)
+    except httpx.ConnectError as exc:
+        hint = (
+            f"无法连接代理 {proxy_url}。"
+            f"请确认：① Clash 已启动；② 端口与 Clash 设置一致"
+            f"（Clash Verge 常见 mixed-port 为 7897，不是 7987）。"
+            f" 详情：{exc}"
+        )
+        return hint
+    except Exception as exc:
+        return f"代理检测失败 ({proxy_url})：{exc}"
+
+
+def _create_openai_client(api_key: str, proxy_url: Optional[str] = None,
+                          timeout: float = DEFAULT_OPENAI_TIMEOUT):
+    """Return an OpenAI client, optionally routed through a proxy."""
+    from openai import OpenAI
+    import httpx
+
+    if proxy_url:
+        http_client = httpx.Client(proxy=proxy_url, timeout=timeout)
+        return OpenAI(api_key=api_key, http_client=http_client, timeout=timeout)
+    return OpenAI(api_key=api_key, timeout=timeout)
+
+
+def _format_openai_error(exc: Exception, proxy_url: Optional[str]) -> str:
+    """Turn SDK/httpx exceptions into actionable Chinese messages."""
+    import httpx
+
+    if isinstance(exc, httpx.ConnectError):
+        if proxy_url:
+            return (
+                f"OpenAI 连接失败（经代理 {proxy_url}）。"
+                f"多为代理未启动或端口填错；Clash Verge 默认 mixed-port 常为 7897。"
+                f" 详情：{exc}"
+            )
+        return f"OpenAI 连接失败（无法直连 api.openai.com）：{exc}"
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause and isinstance(cause, httpx.ConnectError):
+        return _format_openai_error(cause, proxy_url)
+    msg = str(exc).strip() or type(exc).__name__
+    if proxy_url and "connection" in msg.lower():
+        return f"OpenAI API 失败（代理 {proxy_url}）：{msg}"
+    return f"OpenAI API 失败：{msg}"
+
+
+def _call_openai_image(api_key: str, model: str, prompt: str,
+                       size: str, quality: str,
+                       proxy_url: Optional[str] = None,
+                       timeout: float = DEFAULT_OPENAI_TIMEOUT) -> bytes:
+    """Call OpenAI Images API and return the raw PNG bytes of the first image.
+
+    Raises on any failure.
+    """
+    client = _create_openai_client(api_key, proxy_url=proxy_url, timeout=timeout)
+    result = client.images.generate(
+        model=model,
+        prompt=prompt,
+        size=size,
+        quality=quality,
+        n=1,
+    )
+    if not getattr(result, "data", None):
+        raise RuntimeError("OpenAI returned no image data")
+    item = result.data[0]
+    b64 = getattr(item, "b64_json", None)
+    if not b64:
+        raise RuntimeError("OpenAI image response missing b64_json field")
+    return base64.b64decode(b64)
+
+
+def _to_target_resolution(src: Path, dst: Path,
+                          target_w: int = WALLPAPER_TARGET_W,
+                          target_h: int = WALLPAPER_TARGET_H) -> None:
+    """Center-crop `src` to the target aspect ratio, then LANCZOS to target size.
+
+    This avoids stretching when the source aspect (e.g. 1536x1024 = 3:2)
+    differs from the wallpaper aspect (16:9).
+    """
+    img = Image.open(src).convert("RGB")
+    src_w, src_h = img.size
+    target_ratio = target_w / target_h
+    src_ratio = src_w / src_h
+
+    if abs(src_ratio - target_ratio) < 0.01:
+        cropped = img
+    elif src_ratio > target_ratio:
+        new_w = int(round(src_h * target_ratio))
+        x = (src_w - new_w) // 2
+        cropped = img.crop((x, 0, x + new_w, src_h))
+    else:
+        new_h = int(round(src_w / target_ratio))
+        y = (src_h - new_h) // 2
+        cropped = img.crop((0, y, src_w, y + new_h))
+
+    cropped.resize((target_w, target_h), Image.LANCZOS).save(
+        dst, "PNG", optimize=True
+    )
 
 
 # ---------------------------------------------------------------------------
-# Pipeline: generate -> set wallpaper -> archive
+# Pipeline: generate -> crop/resize -> archive -> set wallpaper
 # ---------------------------------------------------------------------------
-
-def _resize_to_1920x1080(src: Path) -> Path:
-    """Resample to exact 1920x1080 with LANCZOS; returns a sibling file."""
-    dst = src.with_name(f"{src.stem}__1920x1080{src.suffix}")
-    img = Image.open(src).convert("RGB").resize((1920, 1080), Image.LANCZOS)
-    img.save(dst, optimize=True)
-    return dst
-
 
 def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
     """Generate one wallpaper image and apply it. Returns a status dict."""
     prompt = (cfg.get("prompt") or "").strip()
     save_dir = Path(cfg.get("save_dir") or DEFAULT_SAVE_DIR).expanduser()
     style = cfg.get("wallpaper_style", "fill")
-    silent = bool(cfg.get("silent", True))
-    chrome_user_data_dir = (cfg.get("chrome_user_data_dir") or "").strip() or None
+    api_key = (cfg.get("openai_api_key") or "").strip()
+    model = (cfg.get("openai_model") or DEFAULT_OPENAI_MODEL).strip()
+    size = (cfg.get("openai_size") or DEFAULT_OPENAI_SIZE).strip()
+    quality = (cfg.get("openai_quality") or DEFAULT_OPENAI_QUALITY).strip()
+    proxy_url: Optional[str] = None
+    if cfg.get("proxy_enabled"):
+        try:
+            proxy_url = _build_proxy_url(
+                cfg.get("proxy_type", DEFAULT_PROXY_TYPE),
+                cfg.get("proxy_host", DEFAULT_PROXY_HOST),
+                int(cfg.get("proxy_port", DEFAULT_PROXY_PORT)),
+            )
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "error": f"代理配置无效: {exc}"}
+
+    if not api_key:
+        return {"ok": False, "error": "OpenAI API Key 为空"}
     if not prompt:
-        return {"ok": False, "error": "prompt is empty"}
+        return {"ok": False, "error": "提示词为空"}
 
     save_dir.mkdir(parents=True, exist_ok=True)
 
-    bg = _load_batch_generate()
-    if bg is None:
-        return {
-            "ok": False,
-            "error": f"cannot load oc-gpt-image2 skill at {OC_SKILL_BATCH}",
-        }
-
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"wallpaper_{ts}.png"
+    raw_path = save_dir / f"wallpaper_{ts}__raw.png"
+    final_path = save_dir / f"wallpaper_{ts}.png"
 
-    with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}_") as tmp:
-        tmp_dir = Path(tmp)
-        log(f"[pipeline] generating into temp dir: {tmp_dir}")
-        log(f"[pipeline] silent={silent}, chrome_profile={chrome_user_data_dir}")
+    if proxy_url:
+        log(f"[pipeline] checking proxy {proxy_url} ...")
+        proxy_err = _verify_proxy(proxy_url)
+        if proxy_err:
+            return {"ok": False, "error": proxy_err}
+        log(f"[pipeline] proxy OK; calling OpenAI {model} "
+            f"(size={size}, quality={quality}, timeout={DEFAULT_OPENAI_TIMEOUT}s) ...")
+    else:
+        log(f"[pipeline] calling OpenAI {model} (size={size}, quality={quality}, "
+            f"timeout={DEFAULT_OPENAI_TIMEOUT}s) ...")
+    try:
+        raw_bytes = _call_openai_image(
+            api_key, model, prompt, size, quality,
+            proxy_url=proxy_url,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": _format_openai_error(exc, proxy_url)}
 
+    try:
+        raw_path.write_bytes(raw_bytes)
+        log(f"[pipeline] saved raw image: {raw_path.name}")
+    except Exception as exc:
+        return {"ok": False, "error": f"写入原图失败: {exc}"}
+
+    try:
+        _to_target_resolution(raw_path, final_path)
+        log(f"[pipeline] cropped & resized to {WALLPAPER_TARGET_W}x{WALLPAPER_TARGET_H}: "
+            f"{final_path.name}")
         try:
-            summary = bg(
-                tasks=[{"prompt": prompt, "filename": filename}],
-                out_dir=str(tmp_dir),
-                delay=0,
-                launch=True,
-                close_at_end=True,
-                login_wait=0 if silent else 30,
-                bridge_timeout=180,
-                image_timeout=480,
-                silent=silent,
-                chrome_user_data_dir=chrome_user_data_dir,
-            )
-        except Exception as exc:
-            return {"ok": False, "error": f"batch_generate crashed: {exc}"}
+            raw_path.unlink()
+        except Exception:
+            pass
+    except Exception as exc:
+        log(f"[pipeline] resize failed, using raw: {exc}")
+        final_path = raw_path
 
-        if summary.get("failed"):
-            reason = summary["failed"][0].get("reason", "unknown")
-            return {"ok": False, "error": f"generation failed: {reason}"}
+    try:
+        set_wallpaper(final_path, style=style)
+        log(f"[pipeline] wallpaper set: {final_path}")
+    except Exception as exc:
+        return {"ok": False, "error": f"set_wallpaper failed: {exc}"}
 
-        produced = tmp_dir / filename
-        if not produced.exists():
-            return {"ok": False, "error": f"expected file not found: {produced}"}
-
-        try:
-            resized = _resize_to_1920x1080(produced)
-        except Exception as exc:
-            log(f"[pipeline] resize failed, using original: {exc}")
-            resized = produced
-
-        archived = save_dir / resized.name
-        try:
-            shutil.copy2(resized, archived)
-            log(f"[pipeline] archived: {archived}")
-        except Exception as exc:
-            return {"ok": False, "error": f"archive copy failed: {exc}"}
-
-        try:
-            set_wallpaper(archived, style=style)
-            log(f"[pipeline] wallpaper set: {archived}")
-        except Exception as exc:
-            return {"ok": False, "error": f"set_wallpaper failed: {exc}"}
-
-    return {"ok": True, "file": str(archived)}
+    return {"ok": True, "file": str(final_path)}
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +378,7 @@ class WallpaperScheduler:
         self._job_id = "wallpaper_job"
 
     def apply_cron(self, cron_expr: str) -> Optional[str]:
-        """Replace the schedule. Returns next-run-time str on success."""
+        """Replace the schedule. Returns a human-readable status string."""
         try:
             trigger = CronTrigger.from_crontab(cron_expr)
         except Exception as exc:
@@ -316,7 +422,7 @@ class TrayApp:
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} 配置")
-        self.root.geometry("640x760")
+        self.root.geometry("640x860")
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
 
         self._build_ui()
@@ -358,7 +464,7 @@ class TrayApp:
 
         # prompt
         ttk.Label(frm, text="提示词").pack(anchor=tk.W, **pad)
-        self.prompt_text = tk.Text(frm, height=8, wrap=tk.WORD)
+        self.prompt_text = tk.Text(frm, height=6, wrap=tk.WORD)
         self.prompt_text.insert("1.0", self.cfg["prompt"])
         self.prompt_text.pack(fill=tk.BOTH, expand=False, **pad)
 
@@ -381,45 +487,103 @@ class TrayApp:
             state="readonly",
         ).pack(fill=tk.X, **pad)
 
-        # Chrome 高级选项
-        chrome_box = ttk.LabelFrame(frm, text="Chrome 选项（用于隔离主浏览器 + 静默运行）")
-        chrome_box.pack(fill=tk.X, padx=12, pady=6)
+        # OpenAI options
+        ai_box = ttk.LabelFrame(frm, text="OpenAI Images API")
+        ai_box.pack(fill=tk.X, padx=12, pady=6)
 
-        self.silent_var = tk.BooleanVar(value=bool(self.cfg.get("silent", True)))
+        ttk.Label(ai_box, text="API Key（sk-...，仅本机存储在 %APPDATA%/GptWallpaperTray/config.json）").pack(
+            anchor=tk.W, padx=8, pady=(6, 0)
+        )
+        self.api_key_var = tk.StringVar(value=self.cfg.get("openai_api_key", ""))
+        self.api_key_entry = ttk.Entry(ai_box, textvariable=self.api_key_var, show="*")
+        self.api_key_entry.pack(fill=tk.X, padx=8, pady=4)
+
+        toggle_row = ttk.Frame(ai_box)
+        toggle_row.pack(fill=tk.X, padx=8)
+        self.show_key_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            chrome_box,
-            text="静默运行（Chrome 窗口移到屏幕外，不打扰你）",
-            variable=self.silent_var,
-        ).pack(anchor=tk.W, padx=8, pady=4)
+            toggle_row,
+            text="显示 Key",
+            variable=self.show_key_var,
+            command=self._toggle_key_visibility,
+        ).pack(side=tk.LEFT)
 
-        ttk.Label(chrome_box, text="专用 Chrome Profile 目录（留空 = 用系统默认 Profile）").pack(
-            anchor=tk.W, padx=8, pady=(4, 0)
+        row_m = ttk.Frame(ai_box)
+        row_m.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row_m, text="模型").pack(side=tk.LEFT)
+        self.model_var = tk.StringVar(value=self.cfg.get("openai_model", DEFAULT_OPENAI_MODEL))
+        ttk.Entry(row_m, textvariable=self.model_var, width=20).pack(
+            side=tk.LEFT, padx=(6, 16)
         )
-        c_row = ttk.Frame(chrome_box)
-        c_row.pack(fill=tk.X, padx=8, pady=4)
-        self.profile_var = tk.StringVar(
-            value=self.cfg.get("chrome_user_data_dir") or DEFAULT_CHROME_PROFILE
+        ttk.Label(row_m, text="尺寸").pack(side=tk.LEFT)
+        self.size_var = tk.StringVar(value=self.cfg.get("openai_size", DEFAULT_OPENAI_SIZE))
+        ttk.Combobox(
+            row_m, textvariable=self.size_var, values=OPENAI_SIZES,
+            state="readonly", width=12,
+        ).pack(side=tk.LEFT, padx=(6, 16))
+        ttk.Label(row_m, text="质量").pack(side=tk.LEFT)
+        self.quality_var = tk.StringVar(
+            value=self.cfg.get("openai_quality", DEFAULT_OPENAI_QUALITY)
         )
-        ttk.Entry(c_row, textvariable=self.profile_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
-        ttk.Button(c_row, text="选择…", command=self._browse_profile_dir).pack(
-            side=tk.LEFT, padx=4
-        )
+        ttk.Combobox(
+            row_m, textvariable=self.quality_var, values=OPENAI_QUALITIES,
+            state="readonly", width=8,
+        ).pack(side=tk.LEFT, padx=6)
 
         ttk.Label(
-            chrome_box,
-            text="配置模式 vs 执行模式：配置模式弹出可见 Chrome 让你登录 / 装扩展；执行模式（cron 触发 + 立即生成）始终静默不可见。",
+            ai_box,
+            text=f"OpenAI 出图后会自动按中心裁切为 16:9，再 LANCZOS 缩放到 "
+                 f"{WALLPAPER_TARGET_W}x{WALLPAPER_TARGET_H}。横版尺寸 1536x1024 失真最小，推荐使用。",
             foreground="#666",
             wraplength=560,
             justify=tk.LEFT,
-        ).pack(anchor=tk.W, padx=8)
+        ).pack(anchor=tk.W, padx=8, pady=(2, 4))
 
-        ttk.Button(
-            chrome_box,
-            text="进入配置模式 - 打开可见 Chrome 完成登录 + 装扩展（一次性）",
-            command=self.open_chrome_for_setup,
-        ).pack(fill=tk.X, padx=8, pady=(4, 8))
+        # proxy
+        proxy_box = ttk.LabelFrame(frm, text="网络代理（Clash 等本地代理）")
+        proxy_box.pack(fill=tk.X, padx=12, pady=6)
+
+        self.proxy_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("proxy_enabled", True)))
+        ttk.Checkbutton(
+            proxy_box,
+            text="启用代理（系统代理关闭时，经本地 SOCKS5/HTTP 访问 OpenAI）",
+            variable=self.proxy_enabled_var,
+        ).pack(anchor=tk.W, padx=8, pady=(6, 2))
+
+        row_p = ttk.Frame(proxy_box)
+        row_p.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row_p, text="类型").pack(side=tk.LEFT)
+        self.proxy_type_var = tk.StringVar(
+            value=self.cfg.get("proxy_type", DEFAULT_PROXY_TYPE)
+        )
+        ttk.Combobox(
+            row_p, textvariable=self.proxy_type_var, values=PROXY_TYPES,
+            state="readonly", width=8,
+        ).pack(side=tk.LEFT, padx=(6, 16))
+        ttk.Label(row_p, text="主机").pack(side=tk.LEFT)
+        self.proxy_host_var = tk.StringVar(
+            value=self.cfg.get("proxy_host", DEFAULT_PROXY_HOST)
+        )
+        ttk.Entry(row_p, textvariable=self.proxy_host_var, width=14).pack(
+            side=tk.LEFT, padx=(6, 16)
+        )
+        ttk.Label(row_p, text="端口").pack(side=tk.LEFT)
+        self.proxy_port_var = tk.StringVar(
+            value=str(self.cfg.get("proxy_port", DEFAULT_PROXY_PORT))
+        )
+        ttk.Entry(row_p, textvariable=self.proxy_port_var, width=6).pack(
+            side=tk.LEFT, padx=6
+        )
+
+        ttk.Label(
+            proxy_box,
+            text=f"默认 {DEFAULT_PROXY_TYPE} {DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}"
+                 f"（Clash Verge 的 mixed-port，可在 Clash 设置里查看）。"
+                 f"请求超时 {DEFAULT_OPENAI_TIMEOUT} 秒。",
+            foreground="#666",
+            wraplength=560,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=8, pady=(2, 8))
 
         # buttons
         btns = ttk.Frame(frm)
@@ -442,81 +606,8 @@ class TrayApp:
         if chosen:
             self.save_dir_var.set(chosen)
 
-    def _browse_profile_dir(self) -> None:
-        chosen = filedialog.askdirectory(
-            initialdir=self.profile_var.get() or str(Path.home())
-        )
-        if chosen:
-            self.profile_var.set(chosen)
-
-    def open_chrome_for_setup(self) -> None:
-        """Open Chrome VISIBLY using the dedicated user-data-dir so the user
-        can install the opencli Browser Bridge extension and log in to ChatGPT.
-
-        This is the ONLY place we deliberately show Chrome on screen. The
-        actual scheduled / manual generation runs always start Chrome with
-        silent=True so the user is not disturbed. We open two tabs at once
-        (chrome://extensions/ and https://chatgpt.com/) and pop up a guidance
-        dialog with the exact steps. We do NOT kill Chrome here — the user
-        closes the window themselves after finishing the one-time setup.
-        """
-        _load_batch_generate()
-        mod = _BG_MODULE_CACHE
-        if mod is None:
-            messagebox.showerror("无法加载 skill",
-                                 f"找不到或无法加载：{OC_SKILL_BATCH}")
-            return
-
-        chrome_exe = mod._find_chrome()
-        if not chrome_exe:
-            messagebox.showerror(
-                "未找到 Chrome",
-                "找不到 Google Chrome 可执行文件，请先安装 Chrome 后重试。"
-            )
-            return
-
-        profile_dir = self.profile_var.get().strip()
-        if not profile_dir:
-            messagebox.showerror(
-                "Profile 目录为空",
-                "请先在「专用 Chrome Profile 目录」中填写一个路径，"
-                "然后再点此按钮。"
-            )
-            return
-        try:
-            Path(profile_dir).mkdir(parents=True, exist_ok=True)
-        except Exception as exc:
-            messagebox.showerror("无法创建 Profile 目录", str(exc))
-            return
-
-        cmd = [
-            chrome_exe,
-            "--new-window",
-            f"--user-data-dir={profile_dir}",
-            "https://chatgpt.com/",
-            "chrome://extensions/",
-        ]
-        try:
-            subprocess.Popen(cmd)
-        except Exception as exc:
-            messagebox.showerror("启动 Chrome 失败", str(exc))
-            return
-
-        self._log(f"[setup] 已可见打开 Chrome (profile={profile_dir})")
-        self._log("[setup] 等待你完成登录 + 装扩展，然后手动关闭 Chrome")
-
-        messagebox.showinfo(
-            "配置模式：Chrome 已可见打开",
-            "已用专用 Profile 打开 Chrome，请在弹出的窗口完成以下两件事：\n\n"
-            "① 切到【chatgpt.com】标签页 → 登录你的 ChatGPT 账户\n"
-            "   （登录后保持页面打开即可）\n\n"
-            "② 切到【chrome://extensions/】标签页 →\n"
-            "   右上角打开「开发者模式」→ 点「加载已解压的扩展程序」→\n"
-            "   选择 opencli Browser Bridge 扩展所在文件夹\n\n"
-            "③ 全部完成后，请手动关闭整个 Chrome 窗口。\n\n"
-            "之后所有自动 / 手动生成任务都会用这个 Profile 静默运行，"
-            "不再需要可见窗口。"
-        )
+    def _toggle_key_visibility(self) -> None:
+        self.api_key_entry.configure(show="" if self.show_key_var.get() else "*")
 
     def _log(self, msg: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -533,13 +624,23 @@ class TrayApp:
     # --------------------------- actions ---------------------------
 
     def _collect_cfg(self) -> dict:
+        try:
+            proxy_port = int(self.proxy_port_var.get().strip() or DEFAULT_PROXY_PORT)
+        except ValueError:
+            proxy_port = DEFAULT_PROXY_PORT
         return {
             "cron": self.cron_var.get().strip(),
             "prompt": self.prompt_text.get("1.0", tk.END).strip(),
             "save_dir": self.save_dir_var.get().strip(),
             "wallpaper_style": self.style_var.get().strip() or "fill",
-            "silent": bool(self.silent_var.get()),
-            "chrome_user_data_dir": self.profile_var.get().strip(),
+            "openai_api_key": self.api_key_var.get().strip(),
+            "openai_model": self.model_var.get().strip() or DEFAULT_OPENAI_MODEL,
+            "openai_size": self.size_var.get().strip() or DEFAULT_OPENAI_SIZE,
+            "openai_quality": self.quality_var.get().strip() or DEFAULT_OPENAI_QUALITY,
+            "proxy_enabled": bool(self.proxy_enabled_var.get()),
+            "proxy_type": self.proxy_type_var.get().strip() or DEFAULT_PROXY_TYPE,
+            "proxy_host": self.proxy_host_var.get().strip() or DEFAULT_PROXY_HOST,
+            "proxy_port": proxy_port,
         }
 
     def save_and_hide(self) -> None:
@@ -555,6 +656,33 @@ class TrayApp:
         if not new_cfg["save_dir"]:
             messagebox.showerror("保存路径为空", "请选择壁纸保存目录")
             return
+        if not new_cfg["openai_api_key"]:
+            messagebox.showerror("OpenAI API Key 为空", "请填写 OpenAI API Key")
+            return
+        if new_cfg["openai_size"] not in OPENAI_SIZES:
+            messagebox.showerror("尺寸不合法", f"请选择 {OPENAI_SIZES} 之一")
+            return
+        if new_cfg["openai_quality"] not in OPENAI_QUALITIES:
+            messagebox.showerror("质量不合法", f"请选择 {OPENAI_QUALITIES} 之一")
+            return
+        if new_cfg["proxy_enabled"]:
+            if new_cfg["proxy_type"] not in PROXY_TYPES:
+                messagebox.showerror("代理类型不合法", f"请选择 {PROXY_TYPES} 之一")
+                return
+            try:
+                port = int(new_cfg["proxy_port"])
+                if not (1 <= port <= 65535):
+                    raise ValueError("port out of range")
+            except (ValueError, TypeError):
+                messagebox.showerror("代理端口不合法", "端口应为 1-65535 的整数")
+                return
+            try:
+                _build_proxy_url(
+                    new_cfg["proxy_type"], new_cfg["proxy_host"], new_cfg["proxy_port"]
+                )
+            except ValueError as exc:
+                messagebox.showerror("代理配置无效", str(exc))
+                return
         try:
             Path(new_cfg["save_dir"]).mkdir(parents=True, exist_ok=True)
         except Exception as exc:

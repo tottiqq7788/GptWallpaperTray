@@ -21,10 +21,15 @@ python -m PyInstaller ^
     --name GptWallpaperTray ^
     --collect-submodules apscheduler ^
     --collect-submodules pystray ^
+    --collect-submodules openai ^
+    --collect-data openai ^
     --hidden-import apscheduler.triggers.cron ^
     --hidden-import apscheduler.executors.pool ^
     --hidden-import pystray._win32 ^
     --hidden-import PIL._tkinter_finder ^
+    --hidden-import openai ^
+    --hidden-import socksio ^
+    --hidden-import httpx ^
     tray_app.py
 
 if errorlevel 1 (
