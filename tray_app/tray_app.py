@@ -3,9 +3,11 @@
 
 A Windows tray application that periodically:
 
-1. Expands the user prompt via an OpenAI chat model (e.g. ``gpt-4.1``).
+1. Optionally asks a chat model (e.g. ``gpt-4.1``) to invent random
+   "dimension words" (scene / activity / outfit / ...) while AVOIDING tags
+   that already appear in local history, so each wallpaper feels fresh.
 2. Generates a wallpaper image by calling the OpenAI Images API
-   (``gpt-image-2``) with the chat model's reply verbatim.
+   (``gpt-image-2``) with the user's original prompt + the random words.
 2. Sets the freshly generated image as the desktop wallpaper.
 3. Saves a copy of the wallpaper into a user-chosen folder.
 
@@ -32,7 +34,7 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 from PIL import Image, ImageDraw
 import pystray
@@ -61,15 +63,31 @@ DEFAULT_OPENAI_QUALITY = "high"
 DEFAULT_OPENAI_TIMEOUT = 300  # seconds; image gen can take 1-2 min
 DEFAULT_CHAT_TIMEOUT = 120
 
-LLM_SYSTEM_PROMPT = """你是一个专业的 AI 绘画提示词工程师。
-用户会给你一段简短的壁纸创作意图。请将其扩写为一条完整、具体、高质量的文生图提示词，用于 gpt-image-2 生成横版桌面壁纸。
+DIMENSION_OPTIONS = [
+    {"key": "scene",      "label": "场景",      "hint": "如 海边 / 咖啡馆 / 地铁站 / 厨房"},
+    {"key": "activity",   "label": "主题/行为", "hint": "如 做饭 / 阅读 / 跑步 / 看电影"},
+    {"key": "outfit",     "label": "着装",      "hint": "如 白色连衣裙 / 牛仔外套 / 汉服"},
+    {"key": "expression", "label": "表情/情绪", "hint": "如 温柔微笑 / 若有所思 / 大笑"},
+    {"key": "lighting",   "label": "光线/时段", "hint": "如 黄昏逆光 / 清晨柔光 / 雨夜霓虹"},
+]
+DIMENSION_KEYS = [d["key"] for d in DIMENSION_OPTIONS]
+DIMENSION_LABEL = {d["key"]: d["label"] for d in DIMENSION_OPTIONS}
+DEFAULT_DIM_ENABLED = {d["key"]: d["key"] in ("scene", "activity") for d in DIMENSION_OPTIONS}
 
-要求：
-- 保留用户的核心主题与风格，不要偏题
-- 补充画面构图、光影、色调、细节、氛围等专业描述
-- 适合 16:9 横版桌面壁纸构图
-- 只生成一张图的场景，不要水印、不要画面内文字
-- 只输出最终提示词正文，不要任何前缀说明、不要 Markdown、不要引号包裹"""
+LLM_SYSTEM_PROMPT = """你是图像创意编排助手。用户会给出一段壁纸创作意图（保持其真实风格不动），\
+你需要为这次出图随机生成若干"维度词组"，仅用于丰富画面，**绝不改写**用户原本的提示词。
+
+严格遵守：
+1. 只输出 JSON 对象（不要 Markdown、不要围栏、不要任何解释），键名固定为用户要求的英文标识，\
+   值为该维度对应的简洁中文词组（2~10 字，画面感强且具体）。
+2. **强烈鼓励开拓全新标签**：优先生成"已有标签"列表中**完全没出现过**的词条，\
+   让这次出图开辟一个新条目（从 0 开始计数）。已有列表只是历史样本，不是候选范围。
+3. 必须**回避高频项**：已有标签里出现次数较多的词条要明确避开，\
+   也不要只换个近义词糊弄（例如已有"在家"就别给"屋内/室内"，应直接换到截然不同的场景）。
+4. 在符合用户主题的前提下，主动想一些罕见但合理的场景/行为/着装等，\
+   范围可覆盖：城市/自然/室内/交通工具/季节场景/工作场合/休闲娱乐/运动/文化活动 等等，越多样越好。
+5. 词组要新颖、自然、生活化、画面感强，不堆砌形容词，不使用品牌名。
+6. 必须严格输出 JSON，且要求的每个维度都要有一个非空值。"""
 
 PROXY_TYPES = ["SOCKS5", "HTTP", "HTTPS"]
 DEFAULT_PROXY_TYPE = "SOCKS5"
@@ -102,8 +120,9 @@ def _default_config() -> dict:
         "save_dir": DEFAULT_SAVE_DIR,
         "wallpaper_style": "fill",
         "openai_api_key": "",
-        "llm_expand_enabled": True,
         "openai_chat_model": DEFAULT_OPENAI_CHAT_MODEL,
+        "dim_enabled": dict(DEFAULT_DIM_ENABLED),
+        "tag_history": {k: {} for k in DIMENSION_KEYS},
         "openai_model": DEFAULT_OPENAI_MODEL,
         "openai_size": DEFAULT_OPENAI_SIZE,
         "openai_quality": DEFAULT_OPENAI_QUALITY,
@@ -125,6 +144,15 @@ def load_config() -> dict:
         return _default_config()
     for k, v in _default_config().items():
         data.setdefault(k, v)
+    # 字段补齐：旧版本可能没有维度/历史字段
+    dim_enabled = dict(DEFAULT_DIM_ENABLED)
+    dim_enabled.update({k: bool(v) for k, v in (data.get("dim_enabled") or {}).items() if k in DIMENSION_KEYS})
+    data["dim_enabled"] = dim_enabled
+    history = {k: {} for k in DIMENSION_KEYS}
+    for k, v in (data.get("tag_history") or {}).items():
+        if k in DIMENSION_KEYS and isinstance(v, dict):
+            history[k] = {str(t): int(c) for t, c in v.items() if isinstance(c, (int, float))}
+    data["tag_history"] = history
     return data
 
 
@@ -183,8 +211,8 @@ def set_wallpaper(image_path: str | os.PathLike, style: str = "fill") -> None:
 # OpenAI chat (prompt expansion) + image generation
 # ---------------------------------------------------------------------------
 
-def _normalize_llm_output(text: str) -> str:
-    """Strip outer whitespace; unwrap accidental markdown fences only."""
+def _strip_json_fence(text: str) -> str:
+    """Trim and unwrap accidental ```json ... ``` markdown fences."""
     text = (text or "").strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -196,25 +224,98 @@ def _normalize_llm_output(text: str) -> str:
     return text
 
 
-def _call_openai_chat(api_key: str, chat_model: str, user_prompt: str,
-                      system_prompt: str = LLM_SYSTEM_PROMPT,
-                      proxy_url: Optional[str] = None,
-                      timeout: float = DEFAULT_CHAT_TIMEOUT) -> str:
-    """Call Chat Completions and return assistant text verbatim (after trim)."""
+def _format_history_for_prompt(tag_history: dict, keys: List[str], top_n: int = 25) -> str:
+    """Render the tag-history dict as a hint block for the LLM."""
+    lines: List[str] = []
+    for key in keys:
+        items = sorted((tag_history.get(key) or {}).items(),
+                       key=lambda x: (-x[1], x[0]))[:top_n]
+        if items:
+            text = "、".join(f"{tag}({cnt})" for tag, cnt in items)
+        else:
+            text = "（暂无）"
+        lines.append(f"- {key}（{DIMENSION_LABEL.get(key, key)}）：{text}")
+    return "\n".join(lines)
+
+
+def _call_openai_dimensions(api_key: str, chat_model: str,
+                            user_prompt: str, dim_keys: List[str],
+                            tag_history: dict,
+                            proxy_url: Optional[str] = None,
+                            timeout: float = DEFAULT_CHAT_TIMEOUT) -> dict:
+    """Ask the LLM to invent one random word per requested dimension.
+
+    Returns a dict mapping ``dim_key`` -> short Chinese phrase. Raises if the
+    response cannot be parsed into a JSON object containing every key.
+    """
+    if not dim_keys:
+        return {}
+
     client = _create_openai_client(api_key, proxy_url=proxy_url, timeout=timeout)
-    response = client.chat.completions.create(
+    bullets = "\n".join(
+        f"- {k}（{DIMENSION_LABEL.get(k, k)}）：{next((d['hint'] for d in DIMENSION_OPTIONS if d['key'] == k), '')}"
+        for k in dim_keys
+    )
+    history_block = _format_history_for_prompt(tag_history, dim_keys)
+    schema_example = "{" + ", ".join(f'"{k}": "..."' for k in dim_keys) + "}"
+    user_msg = (
+        f"用户原始壁纸主题（保持不变，仅作风格参考）：\n{user_prompt}\n\n"
+        f"请为本次出图随机生成以下维度（每项只给 1 个简洁中文词组）：\n{bullets}\n\n"
+        f"【已有标签历史】（数字为累计出现次数）：\n{history_block}\n\n"
+        f"重要要求：\n"
+        f"① 优先开辟**全新标签**（列表里完全没出现过的词），让这次出图新增一个条目；\n"
+        f"② 出现次数高的词条必须回避，近义改写（如已有「在家」就别给「室内/屋内」）也不行；\n"
+        f"③ 多想些罕见但合理的方向，跨场景、跨情境、跨季节都可以，不要局限在历史样本附近。\n\n"
+        f"输出严格 JSON，键名固定为上述英文 key，例如：\n{schema_example}\n"
+        f"不要任何额外说明、Markdown 或代码围栏。"
+    )
+
+    kwargs = dict(
         model=chat_model,
         messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {"role": "system", "content": LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
         ],
+        temperature=1.0,
     )
+    try:
+        response = client.chat.completions.create(
+            response_format={"type": "json_object"}, **kwargs
+        )
+    except Exception:
+        # 某些模型/部署不支持 json_object，降级为普通调用 + 容错解析
+        response = client.chat.completions.create(**kwargs)
+
     if not response.choices:
         raise RuntimeError("Chat API 未返回 choices")
     content = response.choices[0].message.content
     if not content or not str(content).strip():
         raise RuntimeError("Chat API 返回空内容")
-    return _normalize_llm_output(str(content))
+
+    try:
+        parsed = json.loads(_strip_json_fence(str(content)))
+    except Exception as exc:
+        raise RuntimeError(f"LLM 输出不是合法 JSON: {exc}; 原文: {content[:200]}")
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"LLM 输出不是 JSON 对象: {parsed!r}")
+
+    result: dict = {}
+    for k in dim_keys:
+        val = parsed.get(k)
+        if not val or not str(val).strip():
+            raise RuntimeError(f"LLM 输出缺少维度 {k}（{DIMENSION_LABEL.get(k, k)}）")
+        result[k] = str(val).strip()
+    return result
+
+
+def _merge_tag_history(tag_history: dict, new_tags: dict) -> dict:
+    """Increment per-dimension counters; returns the mutated dict."""
+    for key, tag in (new_tags or {}).items():
+        if not tag:
+            continue
+        bucket = tag_history.setdefault(key, {})
+        bucket[str(tag).strip()] = int(bucket.get(str(tag).strip(), 0)) + 1
+    return tag_history
 
 def _build_proxy_url(proxy_type: str, host: str, port: int) -> str:
     """Build a proxy URL for httpx, e.g. ``socks5://127.0.0.1:7987``."""
@@ -338,14 +439,24 @@ def _to_target_resolution(src: Path, dst: Path,
 # Pipeline: generate -> crop/resize -> archive -> set wallpaper
 # ---------------------------------------------------------------------------
 
-def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
-    """Generate one wallpaper image and apply it. Returns a status dict."""
+def run_pipeline(cfg: dict, log: Callable[[str], None] = print,
+                 on_history_update: Optional[Callable[[dict], None]] = None) -> dict:
+    """Generate one wallpaper image and apply it. Returns a status dict.
+
+    ``on_history_update(new_history)`` is invoked AFTER a successful pipeline
+    run when LLM dimensions were used, so the caller can persist the
+    incremented tag-history back to ``config.json``.
+    """
     user_prompt = (cfg.get("prompt") or "").strip()
     save_dir = Path(cfg.get("save_dir") or DEFAULT_SAVE_DIR).expanduser()
     style = cfg.get("wallpaper_style", "fill")
     api_key = (cfg.get("openai_api_key") or "").strip()
-    llm_expand = bool(cfg.get("llm_expand_enabled", True))
     chat_model = (cfg.get("openai_chat_model") or DEFAULT_OPENAI_CHAT_MODEL).strip()
+    dim_enabled = cfg.get("dim_enabled") or {}
+    dim_keys = [k for k in DIMENSION_KEYS if dim_enabled.get(k)]
+    tag_history = dict(cfg.get("tag_history") or {})
+    for k in DIMENSION_KEYS:
+        tag_history.setdefault(k, {})
     model = (cfg.get("openai_model") or DEFAULT_OPENAI_MODEL).strip()
     size = (cfg.get("openai_size") or DEFAULT_OPENAI_SIZE).strip()
     quality = (cfg.get("openai_quality") or DEFAULT_OPENAI_QUALITY).strip()
@@ -379,26 +490,38 @@ def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
             return {"ok": False, "error": proxy_err}
         log("[pipeline] proxy OK")
 
-    image_prompt = user_prompt
-    if llm_expand:
-        log(f"[pipeline] step 1/2: LLM 扩写提示词 ({chat_model}) ...")
-        log(f"[pipeline] 原始提示词: {user_prompt[:200]}{'...' if len(user_prompt) > 200 else ''}")
+    dim_tags: dict = {}
+    if dim_keys:
+        labels = "、".join(DIMENSION_LABEL.get(k, k) for k in dim_keys)
+        log(f"[pipeline] step 1/2: LLM 生成随机维度 [{labels}]（{chat_model}）...")
         try:
-            image_prompt = _call_openai_chat(
-                api_key, chat_model, user_prompt, proxy_url=proxy_url,
+            dim_tags = _call_openai_dimensions(
+                api_key, chat_model, user_prompt, dim_keys, tag_history,
+                proxy_url=proxy_url,
             )
         except Exception as exc:
             return {"ok": False, "error": _format_openai_error(exc, proxy_url)}
-        log(f"[pipeline] 扩写后提示词: {image_prompt[:300]}{'...' if len(image_prompt) > 300 else ''}")
-        try:
-            prompt_path.write_text(
-                f"=== 原始提示词 ===\n{user_prompt}\n\n"
-                f"=== LLM 扩写 ({chat_model}) ===\n{image_prompt}\n",
-                encoding="utf-8",
-            )
-            log(f"[pipeline] 提示词已存档: {prompt_path.name}")
-        except Exception as exc:
-            log(f"[pipeline] 提示词存档失败（可忽略）: {exc}")
+        log("[pipeline] 本次维度词: "
+            + "; ".join(f"{DIMENSION_LABEL.get(k, k)}={v}" for k, v in dim_tags.items()))
+
+    image_prompt = user_prompt
+    if dim_tags:
+        bullets = "\n".join(
+            f"- {DIMENSION_LABEL.get(k, k)}：{v}" for k, v in dim_tags.items()
+        )
+        image_prompt = f"{user_prompt}\n\n本次画面要素：\n{bullets}"
+
+    try:
+        prompt_path.write_text(
+            f"=== 用户原始提示词 ===\n{user_prompt}\n\n"
+            f"=== LLM 随机维度（{chat_model}）===\n"
+            + (json.dumps(dim_tags, ensure_ascii=False, indent=2) if dim_tags else "（未启用）")
+            + f"\n\n=== 最终交给 {model} 的提示词 ===\n{image_prompt}\n",
+            encoding="utf-8",
+        )
+        log(f"[pipeline] 提示词已存档: {prompt_path.name}")
+    except Exception as exc:
+        log(f"[pipeline] 提示词存档失败（可忽略）: {exc}")
 
     log(f"[pipeline] step 2/2: 生图 {model} "
         f"(size={size}, quality={quality}, timeout={DEFAULT_OPENAI_TIMEOUT}s) ...")
@@ -434,7 +557,15 @@ def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
     except Exception as exc:
         return {"ok": False, "error": f"set_wallpaper failed: {exc}"}
 
-    return {"ok": True, "file": str(final_path)}
+    if dim_tags:
+        new_history = _merge_tag_history(tag_history, dim_tags)
+        if on_history_update:
+            try:
+                on_history_update(new_history)
+            except Exception as exc:
+                log(f"[pipeline] 更新历史失败（不影响壁纸）: {exc}")
+
+    return {"ok": True, "file": str(final_path), "dim_tags": dim_tags}
 
 
 # ---------------------------------------------------------------------------
@@ -493,7 +624,8 @@ class TrayApp:
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} 配置")
-        self.root.geometry("640x920")
+        self.root.geometry("1000x720")
+        self.root.minsize(880, 600)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
 
         self._build_ui()
@@ -518,169 +650,15 @@ class TrayApp:
     # ----------------------------- UI -----------------------------
 
     def _build_ui(self) -> None:
-        pad = {"padx": 12, "pady": 6}
+        root_frm = ttk.Frame(self.root)
+        root_frm.pack(fill=tk.BOTH, expand=True)
 
-        frm = ttk.Frame(self.root)
-        frm.pack(fill=tk.BOTH, expand=True)
+        # ---- 底部：按钮栏 + 日志（先 pack 到底，保证永远可见）----
+        log_frame = ttk.LabelFrame(root_frm, text="运行日志")
+        btns = ttk.Frame(root_frm)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=(4, 8))
+        log_frame.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=False, padx=12, pady=(4, 0))
 
-        # cron
-        ttk.Label(frm, text="Cron 表达式（5 字段：分 时 日 月 周）").pack(anchor=tk.W, **pad)
-        self.cron_var = tk.StringVar(value=self.cfg["cron"])
-        ttk.Entry(frm, textvariable=self.cron_var).pack(fill=tk.X, **pad)
-        ttk.Label(
-            frm,
-            text="例：0 9 * * *  → 每天 09:00；*/30 * * * * → 每 30 分钟；0 8,20 * * * → 每天 08:00 与 20:00",
-            foreground="#666",
-        ).pack(anchor=tk.W, padx=12)
-
-        # prompt
-        ttk.Label(frm, text="提示词（原始意图，将先经 LLM 扩写再生图）").pack(anchor=tk.W, **pad)
-        self.prompt_text = tk.Text(frm, height=6, wrap=tk.WORD)
-        self.prompt_text.insert("1.0", self.cfg["prompt"])
-        self.prompt_text.pack(fill=tk.BOTH, expand=False, **pad)
-
-        # save dir
-        ttk.Label(frm, text="壁纸保存路径").pack(anchor=tk.W, **pad)
-        row = ttk.Frame(frm)
-        row.pack(fill=tk.X, **pad)
-        self.save_dir_var = tk.StringVar(value=self.cfg["save_dir"])
-        ttk.Entry(row, textvariable=self.save_dir_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
-        ttk.Button(row, text="选择…", command=self._browse_dir).pack(side=tk.LEFT, padx=4)
-
-        # wallpaper style
-        ttk.Label(frm, text="壁纸显示模式").pack(anchor=tk.W, **pad)
-        self.style_var = tk.StringVar(value=self.cfg.get("wallpaper_style", "fill"))
-        ttk.Combobox(
-            frm, textvariable=self.style_var,
-            values=list(WALLPAPER_STYLE_MAP.keys()),
-            state="readonly",
-        ).pack(fill=tk.X, **pad)
-
-        # OpenAI options
-        ai_box = ttk.LabelFrame(frm, text="OpenAI API")
-        ai_box.pack(fill=tk.X, padx=12, pady=6)
-
-        ttk.Label(ai_box, text="API Key（sk-...，仅本机存储在 %APPDATA%/GptWallpaperTray/config.json）").pack(
-            anchor=tk.W, padx=8, pady=(6, 0)
-        )
-        self.api_key_var = tk.StringVar(value=self.cfg.get("openai_api_key", ""))
-        self.api_key_entry = ttk.Entry(ai_box, textvariable=self.api_key_var, show="*")
-        self.api_key_entry.pack(fill=tk.X, padx=8, pady=4)
-
-        toggle_row = ttk.Frame(ai_box)
-        toggle_row.pack(fill=tk.X, padx=8)
-        self.show_key_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            toggle_row,
-            text="显示 Key",
-            variable=self.show_key_var,
-            command=self._toggle_key_visibility,
-        ).pack(side=tk.LEFT)
-
-        self.llm_expand_var = tk.BooleanVar(value=bool(self.cfg.get("llm_expand_enabled", True)))
-        ttk.Checkbutton(
-            ai_box,
-            text="启用 LLM 扩写提示词（推荐：先经大模型扩写，再原样交给 gpt-image-2 生图）",
-            variable=self.llm_expand_var,
-        ).pack(anchor=tk.W, padx=8, pady=(4, 2))
-
-        row_chat = ttk.Frame(ai_box)
-        row_chat.pack(fill=tk.X, padx=8, pady=4)
-        ttk.Label(row_chat, text="LLM 模型").pack(side=tk.LEFT)
-        self.chat_model_var = tk.StringVar(
-            value=self.cfg.get("openai_chat_model", DEFAULT_OPENAI_CHAT_MODEL)
-        )
-        ttk.Entry(row_chat, textvariable=self.chat_model_var, width=22).pack(
-            side=tk.LEFT, padx=(6, 16)
-        )
-        ttk.Label(
-            row_chat,
-            text="如 gpt-4.1 / gpt-4o / gpt-4.1-mini",
-            foreground="#666",
-        ).pack(side=tk.LEFT)
-
-        row_m = ttk.Frame(ai_box)
-        row_m.pack(fill=tk.X, padx=8, pady=4)
-        ttk.Label(row_m, text="生图模型").pack(side=tk.LEFT)
-        self.model_var = tk.StringVar(value=self.cfg.get("openai_model", DEFAULT_OPENAI_MODEL))
-        ttk.Entry(row_m, textvariable=self.model_var, width=20).pack(
-            side=tk.LEFT, padx=(6, 16)
-        )
-        ttk.Label(row_m, text="尺寸").pack(side=tk.LEFT)
-        self.size_var = tk.StringVar(value=self.cfg.get("openai_size", DEFAULT_OPENAI_SIZE))
-        ttk.Combobox(
-            row_m, textvariable=self.size_var, values=OPENAI_SIZES,
-            state="readonly", width=12,
-        ).pack(side=tk.LEFT, padx=(6, 16))
-        ttk.Label(row_m, text="质量").pack(side=tk.LEFT)
-        self.quality_var = tk.StringVar(
-            value=self.cfg.get("openai_quality", DEFAULT_OPENAI_QUALITY)
-        )
-        ttk.Combobox(
-            row_m, textvariable=self.quality_var, values=OPENAI_QUALITIES,
-            state="readonly", width=8,
-        ).pack(side=tk.LEFT, padx=6)
-
-        ttk.Label(
-            ai_box,
-            text=f"OpenAI 出图后会自动按中心裁切为 16:9，再 LANCZOS 缩放到 "
-                 f"{WALLPAPER_TARGET_W}x{WALLPAPER_TARGET_H}。横版尺寸 1536x1024 失真最小，推荐使用。",
-            foreground="#666",
-            wraplength=560,
-            justify=tk.LEFT,
-        ).pack(anchor=tk.W, padx=8, pady=(2, 4))
-
-        # proxy
-        proxy_box = ttk.LabelFrame(frm, text="网络代理（Clash 等本地代理）")
-        proxy_box.pack(fill=tk.X, padx=12, pady=6)
-
-        self.proxy_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("proxy_enabled", True)))
-        ttk.Checkbutton(
-            proxy_box,
-            text="启用代理（系统代理关闭时，经本地 SOCKS5/HTTP 访问 OpenAI）",
-            variable=self.proxy_enabled_var,
-        ).pack(anchor=tk.W, padx=8, pady=(6, 2))
-
-        row_p = ttk.Frame(proxy_box)
-        row_p.pack(fill=tk.X, padx=8, pady=4)
-        ttk.Label(row_p, text="类型").pack(side=tk.LEFT)
-        self.proxy_type_var = tk.StringVar(
-            value=self.cfg.get("proxy_type", DEFAULT_PROXY_TYPE)
-        )
-        ttk.Combobox(
-            row_p, textvariable=self.proxy_type_var, values=PROXY_TYPES,
-            state="readonly", width=8,
-        ).pack(side=tk.LEFT, padx=(6, 16))
-        ttk.Label(row_p, text="主机").pack(side=tk.LEFT)
-        self.proxy_host_var = tk.StringVar(
-            value=self.cfg.get("proxy_host", DEFAULT_PROXY_HOST)
-        )
-        ttk.Entry(row_p, textvariable=self.proxy_host_var, width=14).pack(
-            side=tk.LEFT, padx=(6, 16)
-        )
-        ttk.Label(row_p, text="端口").pack(side=tk.LEFT)
-        self.proxy_port_var = tk.StringVar(
-            value=str(self.cfg.get("proxy_port", DEFAULT_PROXY_PORT))
-        )
-        ttk.Entry(row_p, textvariable=self.proxy_port_var, width=6).pack(
-            side=tk.LEFT, padx=6
-        )
-
-        ttk.Label(
-            proxy_box,
-            text=f"默认 {DEFAULT_PROXY_TYPE} {DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}"
-                 f"（Clash Verge 的 mixed-port，可在 Clash 设置里查看）。"
-                 f"请求超时 {DEFAULT_OPENAI_TIMEOUT} 秒。",
-            foreground="#666",
-            wraplength=560,
-            justify=tk.LEFT,
-        ).pack(anchor=tk.W, padx=8, pady=(2, 8))
-
-        # buttons
-        btns = ttk.Frame(frm)
-        btns.pack(fill=tk.X, **pad)
         ttk.Button(btns, text="保存并收回托盘", command=self.save_and_hide).pack(
             side=tk.LEFT, padx=4
         )
@@ -689,10 +667,196 @@ class TrayApp:
         )
         ttk.Button(btns, text="退出程序", command=self.quit_app).pack(side=tk.RIGHT, padx=4)
 
-        # log
-        ttk.Label(frm, text="运行日志").pack(anchor=tk.W, **pad)
-        self.log_text = tk.Text(frm, height=8, state=tk.DISABLED, bg="#111", fg="#9f9")
-        self.log_text.pack(fill=tk.BOTH, expand=True, **pad)
+        self.log_text = tk.Text(log_frame, height=7, state=tk.DISABLED, bg="#111", fg="#9f9")
+        self.log_text.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+        # ---- 顶部：cron + 提示词（横跨整宽）----
+        top = ttk.Frame(root_frm)
+        top.pack(side=tk.TOP, fill=tk.X, padx=12, pady=(8, 4))
+
+        ttk.Label(top, text="Cron 表达式（5 字段：分 时 日 月 周）").pack(anchor=tk.W)
+        self.cron_var = tk.StringVar(value=self.cfg["cron"])
+        ttk.Entry(top, textvariable=self.cron_var).pack(fill=tk.X, pady=(2, 2))
+        ttk.Label(
+            top,
+            text="例：0 9 * * * → 每天 09:00；*/30 * * * * → 每 30 分钟；0 8,20 * * * → 每天 08:00 与 20:00",
+            foreground="#666",
+        ).pack(anchor=tk.W)
+
+        ttk.Label(
+            top, text="提示词（核心意图；下方勾选的维度由 LLM 随机生成并附加）"
+        ).pack(anchor=tk.W, pady=(6, 0))
+        self.prompt_text = tk.Text(top, height=4, wrap=tk.WORD)
+        self.prompt_text.insert("1.0", self.cfg["prompt"])
+        self.prompt_text.pack(fill=tk.X, pady=(2, 0))
+
+        # ---- 中间：两列 grid 布局 ----
+        cols = ttk.Frame(root_frm)
+        cols.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=4)
+        cols.columnconfigure(0, weight=1, uniform="col")
+        cols.columnconfigure(1, weight=1, uniform="col")
+
+        left = ttk.Frame(cols)
+        right = ttk.Frame(cols)
+        left.grid(row=0, column=0, sticky="nsew", padx=4)
+        right.grid(row=0, column=1, sticky="nsew", padx=4)
+
+        # ---- 左列 ----
+        # 保存路径
+        path_box = ttk.LabelFrame(left, text="保存路径与显示模式")
+        path_box.pack(fill=tk.X, pady=4)
+        row_path = ttk.Frame(path_box)
+        row_path.pack(fill=tk.X, padx=8, pady=(6, 2))
+        self.save_dir_var = tk.StringVar(value=self.cfg["save_dir"])
+        ttk.Entry(row_path, textvariable=self.save_dir_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        ttk.Button(row_path, text="选择…", command=self._browse_dir).pack(side=tk.LEFT, padx=4)
+
+        row_style = ttk.Frame(path_box)
+        row_style.pack(fill=tk.X, padx=8, pady=(2, 8))
+        ttk.Label(row_style, text="显示模式").pack(side=tk.LEFT)
+        self.style_var = tk.StringVar(value=self.cfg.get("wallpaper_style", "fill"))
+        ttk.Combobox(
+            row_style, textvariable=self.style_var,
+            values=list(WALLPAPER_STYLE_MAP.keys()),
+            state="readonly", width=12,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        # OpenAI API
+        ai_box = ttk.LabelFrame(left, text="OpenAI API")
+        ai_box.pack(fill=tk.X, pady=4)
+
+        ttk.Label(
+            ai_box, text="API Key（sk-...，仅本机存储于 %APPDATA%/GptWallpaperTray/config.json）"
+        ).pack(anchor=tk.W, padx=8, pady=(6, 0))
+        self.api_key_var = tk.StringVar(value=self.cfg.get("openai_api_key", ""))
+        self.api_key_entry = ttk.Entry(ai_box, textvariable=self.api_key_var, show="*")
+        self.api_key_entry.pack(fill=tk.X, padx=8, pady=4)
+
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            ai_box, text="显示 Key", variable=self.show_key_var,
+            command=self._toggle_key_visibility,
+        ).pack(anchor=tk.W, padx=8)
+
+        row_chat = ttk.Frame(ai_box)
+        row_chat.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row_chat, text="LLM 模型").pack(side=tk.LEFT)
+        self.chat_model_var = tk.StringVar(
+            value=self.cfg.get("openai_chat_model", DEFAULT_OPENAI_CHAT_MODEL)
+        )
+        ttk.Entry(row_chat, textvariable=self.chat_model_var, width=22).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+
+        row_m = ttk.Frame(ai_box)
+        row_m.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row_m, text="生图模型").pack(side=tk.LEFT)
+        self.model_var = tk.StringVar(value=self.cfg.get("openai_model", DEFAULT_OPENAI_MODEL))
+        ttk.Entry(row_m, textvariable=self.model_var, width=18).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+
+        row_sz = ttk.Frame(ai_box)
+        row_sz.pack(fill=tk.X, padx=8, pady=(4, 8))
+        ttk.Label(row_sz, text="尺寸").pack(side=tk.LEFT)
+        self.size_var = tk.StringVar(value=self.cfg.get("openai_size", DEFAULT_OPENAI_SIZE))
+        ttk.Combobox(
+            row_sz, textvariable=self.size_var, values=OPENAI_SIZES,
+            state="readonly", width=12,
+        ).pack(side=tk.LEFT, padx=(6, 16))
+        ttk.Label(row_sz, text="质量").pack(side=tk.LEFT)
+        self.quality_var = tk.StringVar(
+            value=self.cfg.get("openai_quality", DEFAULT_OPENAI_QUALITY)
+        )
+        ttk.Combobox(
+            row_sz, textvariable=self.quality_var, values=OPENAI_QUALITIES,
+            state="readonly", width=8,
+        ).pack(side=tk.LEFT, padx=6)
+
+        ttk.Label(
+            ai_box,
+            text=f"出图后会自动中心裁切为 16:9 并 LANCZOS 缩放到 "
+                 f"{WALLPAPER_TARGET_W}x{WALLPAPER_TARGET_H}。1536x1024 失真最小，推荐使用。",
+            foreground="#666", wraplength=420, justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=8, pady=(0, 6))
+
+        # 网络代理
+        proxy_box = ttk.LabelFrame(left, text="网络代理（Clash 等本地代理）")
+        proxy_box.pack(fill=tk.X, pady=4)
+
+        self.proxy_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("proxy_enabled", True)))
+        ttk.Checkbutton(
+            proxy_box,
+            text="启用代理（系统代理关闭时，经本地 SOCKS5/HTTP 访问 OpenAI）",
+            variable=self.proxy_enabled_var,
+        ).pack(anchor=tk.W, padx=8, pady=(6, 2))
+
+        row_p1 = ttk.Frame(proxy_box)
+        row_p1.pack(fill=tk.X, padx=8, pady=2)
+        ttk.Label(row_p1, text="类型").pack(side=tk.LEFT)
+        self.proxy_type_var = tk.StringVar(value=self.cfg.get("proxy_type", DEFAULT_PROXY_TYPE))
+        ttk.Combobox(
+            row_p1, textvariable=self.proxy_type_var, values=PROXY_TYPES,
+            state="readonly", width=8,
+        ).pack(side=tk.LEFT, padx=(6, 16))
+        ttk.Label(row_p1, text="主机").pack(side=tk.LEFT)
+        self.proxy_host_var = tk.StringVar(value=self.cfg.get("proxy_host", DEFAULT_PROXY_HOST))
+        ttk.Entry(row_p1, textvariable=self.proxy_host_var, width=14).pack(
+            side=tk.LEFT, padx=(6, 16)
+        )
+        ttk.Label(row_p1, text="端口").pack(side=tk.LEFT)
+        self.proxy_port_var = tk.StringVar(value=str(self.cfg.get("proxy_port", DEFAULT_PROXY_PORT)))
+        ttk.Entry(row_p1, textvariable=self.proxy_port_var, width=6).pack(
+            side=tk.LEFT, padx=6
+        )
+
+        ttk.Label(
+            proxy_box,
+            text=f"默认 {DEFAULT_PROXY_TYPE} {DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}"
+                 f"（Clash Verge 的 mixed-port）。请求超时 {DEFAULT_OPENAI_TIMEOUT} 秒。",
+            foreground="#666", wraplength=420, justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=8, pady=(0, 6))
+
+        # ---- 右列 ----
+        # 随机维度
+        dim_box = ttk.LabelFrame(right, text="随机维度（防止题材重复；由 LLM 额外生成）")
+        dim_box.pack(fill=tk.BOTH, expand=True, pady=4)
+
+        ttk.Label(
+            dim_box,
+            text="勾选哪些维度，LLM 就生成哪些；下次生成会鼓励开新标签、回避高频已有标签。",
+            foreground="#666", wraplength=420, justify=tk.LEFT,
+        ).pack(anchor=tk.W, padx=8, pady=(6, 2))
+
+        self.dim_vars: dict = {}
+        self.dim_hist_labels: dict = {}
+        saved_dim = self.cfg.get("dim_enabled") or {}
+        history = self.cfg.get("tag_history") or {}
+        for d in DIMENSION_OPTIONS:
+            line = ttk.Frame(dim_box)
+            line.pack(fill=tk.X, padx=8, pady=1)
+            default_val = DEFAULT_DIM_ENABLED.get(d["key"], False)
+            var = tk.BooleanVar(value=bool(saved_dim.get(d["key"], default_val)))
+            self.dim_vars[d["key"]] = var
+            ttk.Checkbutton(
+                line, text=f"{d['label']}  ({d['hint']})", variable=var,
+            ).pack(anchor=tk.W)
+            hist_lbl = ttk.Label(line, text="", foreground="#888")
+            hist_lbl.pack(anchor=tk.W, padx=(22, 0))
+            self.dim_hist_labels[d["key"]] = hist_lbl
+
+        hist_btn_row = ttk.Frame(dim_box)
+        hist_btn_row.pack(fill=tk.X, padx=8, pady=(4, 8))
+        ttk.Button(
+            hist_btn_row, text="查看完整历史", command=self._show_tag_history
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            hist_btn_row, text="清空历史", command=self._clear_tag_history
+        ).pack(side=tk.LEFT, padx=2)
+
+        self._refresh_dim_history_labels(history)
 
     def _browse_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.save_dir_var.get() or str(Path.home()))
@@ -714,6 +878,46 @@ class TrayApp:
             pass
         print(line, end="")
 
+    # --------------------------- tag history ---------------------------
+
+    def _refresh_dim_history_labels(self, history: Optional[dict] = None) -> None:
+        history = history if history is not None else (self.cfg.get("tag_history") or {})
+        for key, lbl in self.dim_hist_labels.items():
+            bucket = history.get(key) or {}
+            if not bucket:
+                lbl.configure(text="历史: 0 项")
+                continue
+            top = sorted(bucket.items(), key=lambda x: (-x[1], x[0]))[:3]
+            preview = "、".join(f"{t}×{c}" for t, c in top)
+            total = sum(bucket.values())
+            lbl.configure(text=f"历史 {len(bucket)} 项 / 累计 {total} 次：{preview}")
+
+    def _show_tag_history(self) -> None:
+        history = self.cfg.get("tag_history") or {}
+        lines = []
+        for d in DIMENSION_OPTIONS:
+            bucket = history.get(d["key"]) or {}
+            lines.append(f"== {d['label']} ({d['key']}) - 共 {len(bucket)} 项 ==")
+            if not bucket:
+                lines.append("  （暂无）")
+            else:
+                for tag, cnt in sorted(bucket.items(), key=lambda x: (-x[1], x[0])):
+                    lines.append(f"  {tag} × {cnt}")
+            lines.append("")
+        messagebox.showinfo("关键词标签历史", "\n".join(lines).strip() or "（暂无历史）")
+
+    def _clear_tag_history(self) -> None:
+        if not messagebox.askyesno("清空历史", "确认清空所有维度的标签历史？\n此操作不可恢复。"):
+            return
+        self.cfg["tag_history"] = {k: {} for k in DIMENSION_KEYS}
+        try:
+            save_config(self.cfg)
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc))
+            return
+        self._refresh_dim_history_labels(self.cfg["tag_history"])
+        self._log("[config] 标签历史已清空")
+
     # --------------------------- actions ---------------------------
 
     def _collect_cfg(self) -> dict:
@@ -721,14 +925,17 @@ class TrayApp:
             proxy_port = int(self.proxy_port_var.get().strip() or DEFAULT_PROXY_PORT)
         except ValueError:
             proxy_port = DEFAULT_PROXY_PORT
+        dim_enabled = {k: bool(v.get()) for k, v in self.dim_vars.items()}
         return {
             "cron": self.cron_var.get().strip(),
             "prompt": self.prompt_text.get("1.0", tk.END).strip(),
             "save_dir": self.save_dir_var.get().strip(),
             "wallpaper_style": self.style_var.get().strip() or "fill",
             "openai_api_key": self.api_key_var.get().strip(),
-            "llm_expand_enabled": bool(self.llm_expand_var.get()),
             "openai_chat_model": self.chat_model_var.get().strip() or DEFAULT_OPENAI_CHAT_MODEL,
+            "dim_enabled": dim_enabled,
+            # 历史不是 UI 控件来源，但要随保存保持，避免被覆盖
+            "tag_history": dict(self.cfg.get("tag_history") or {}),
             "openai_model": self.model_var.get().strip() or DEFAULT_OPENAI_MODEL,
             "openai_size": self.size_var.get().strip() or DEFAULT_OPENAI_SIZE,
             "openai_quality": self.quality_var.get().strip() or DEFAULT_OPENAI_QUALITY,
@@ -754,8 +961,8 @@ class TrayApp:
         if not new_cfg["openai_api_key"]:
             messagebox.showerror("OpenAI API Key 为空", "请填写 OpenAI API Key")
             return
-        if new_cfg["llm_expand_enabled"] and not new_cfg["openai_chat_model"]:
-            messagebox.showerror("LLM 模型为空", "启用扩写时请填写 LLM 模型名")
+        if any(new_cfg["dim_enabled"].values()) and not new_cfg["openai_chat_model"]:
+            messagebox.showerror("LLM 模型为空", "勾选任意随机维度时请填写 LLM 模型名")
             return
         if new_cfg["openai_size"] not in OPENAI_SIZES:
             messagebox.showerror("尺寸不合法", f"请选择 {OPENAI_SIZES} 之一")
@@ -809,13 +1016,29 @@ class TrayApp:
         self._log("[run] starting wallpaper generation ...")
         cfg_snapshot = dict(self.cfg)
         try:
-            result = run_pipeline(cfg_snapshot, log=self._log)
+            result = run_pipeline(
+                cfg_snapshot,
+                log=self._log,
+                on_history_update=self._on_history_updated,
+            )
         except Exception as exc:
             result = {"ok": False, "error": f"unhandled: {exc}"}
         if result.get("ok"):
             self._log(f"[run] success -> {result.get('file')}")
         else:
             self._log(f"[run] FAILED: {result.get('error')}")
+
+    def _on_history_updated(self, new_history: dict) -> None:
+        """Persist incremented tag-history back to config.json and refresh UI."""
+        self.cfg["tag_history"] = new_history
+        try:
+            save_config(self.cfg)
+        except Exception as exc:
+            self._log(f"[run] 保存历史失败（仅本次未落盘）: {exc}")
+        try:
+            self.root.after(0, lambda: self._refresh_dim_history_labels(new_history))
+        except Exception:
+            pass
 
     # --------------------------- tray ---------------------------
 
