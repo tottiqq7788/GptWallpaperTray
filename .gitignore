@@ -53,6 +53,7 @@ desktop.ini
 # Local runtime files
 # ---------------------------------------------------------------------------
 *.log
+*.log.err
 .env
 .env.*
 !.env.example

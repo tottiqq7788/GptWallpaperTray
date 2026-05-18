@@ -3,8 +3,9 @@
 
 A Windows tray application that periodically:
 
-1. Generates a wallpaper image by calling the OpenAI Images API
-   (e.g. ``gpt-image-2``) with a user-configured prompt.
+1. Expands the user prompt via an OpenAI chat model (e.g. ``gpt-4.1``).
+2. Generates a wallpaper image by calling the OpenAI Images API
+   (``gpt-image-2``) with the chat model's reply verbatim.
 2. Sets the freshly generated image as the desktop wallpaper.
 3. Saves a copy of the wallpaper into a user-chosen folder.
 
@@ -54,9 +55,21 @@ DEFAULT_SAVE_DIR = str(Path.home() / "Pictures" / APP_NAME)
 OPENAI_SIZES = ["1024x1024", "1536x1024", "1024x1536"]
 OPENAI_QUALITIES = ["low", "medium", "high"]
 DEFAULT_OPENAI_MODEL = "gpt-image-2"
+DEFAULT_OPENAI_CHAT_MODEL = "gpt-4.1"
 DEFAULT_OPENAI_SIZE = "1536x1024"
 DEFAULT_OPENAI_QUALITY = "high"
 DEFAULT_OPENAI_TIMEOUT = 300  # seconds; image gen can take 1-2 min
+DEFAULT_CHAT_TIMEOUT = 120
+
+LLM_SYSTEM_PROMPT = """你是一个专业的 AI 绘画提示词工程师。
+用户会给你一段简短的壁纸创作意图。请将其扩写为一条完整、具体、高质量的文生图提示词，用于 gpt-image-2 生成横版桌面壁纸。
+
+要求：
+- 保留用户的核心主题与风格，不要偏题
+- 补充画面构图、光影、色调、细节、氛围等专业描述
+- 适合 16:9 横版桌面壁纸构图
+- 只生成一张图的场景，不要水印、不要画面内文字
+- 只输出最终提示词正文，不要任何前缀说明、不要 Markdown、不要引号包裹"""
 
 PROXY_TYPES = ["SOCKS5", "HTTP", "HTTPS"]
 DEFAULT_PROXY_TYPE = "SOCKS5"
@@ -89,6 +102,8 @@ def _default_config() -> dict:
         "save_dir": DEFAULT_SAVE_DIR,
         "wallpaper_style": "fill",
         "openai_api_key": "",
+        "llm_expand_enabled": True,
+        "openai_chat_model": DEFAULT_OPENAI_CHAT_MODEL,
         "openai_model": DEFAULT_OPENAI_MODEL,
         "openai_size": DEFAULT_OPENAI_SIZE,
         "openai_quality": DEFAULT_OPENAI_QUALITY,
@@ -165,8 +180,41 @@ def set_wallpaper(image_path: str | os.PathLike, style: str = "fill") -> None:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI image generation
+# OpenAI chat (prompt expansion) + image generation
 # ---------------------------------------------------------------------------
+
+def _normalize_llm_output(text: str) -> str:
+    """Strip outer whitespace; unwrap accidental markdown fences only."""
+    text = (text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def _call_openai_chat(api_key: str, chat_model: str, user_prompt: str,
+                      system_prompt: str = LLM_SYSTEM_PROMPT,
+                      proxy_url: Optional[str] = None,
+                      timeout: float = DEFAULT_CHAT_TIMEOUT) -> str:
+    """Call Chat Completions and return assistant text verbatim (after trim)."""
+    client = _create_openai_client(api_key, proxy_url=proxy_url, timeout=timeout)
+    response = client.chat.completions.create(
+        model=chat_model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    )
+    if not response.choices:
+        raise RuntimeError("Chat API 未返回 choices")
+    content = response.choices[0].message.content
+    if not content or not str(content).strip():
+        raise RuntimeError("Chat API 返回空内容")
+    return _normalize_llm_output(str(content))
 
 def _build_proxy_url(proxy_type: str, host: str, port: int) -> str:
     """Build a proxy URL for httpx, e.g. ``socks5://127.0.0.1:7987``."""
@@ -292,10 +340,12 @@ def _to_target_resolution(src: Path, dst: Path,
 
 def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
     """Generate one wallpaper image and apply it. Returns a status dict."""
-    prompt = (cfg.get("prompt") or "").strip()
+    user_prompt = (cfg.get("prompt") or "").strip()
     save_dir = Path(cfg.get("save_dir") or DEFAULT_SAVE_DIR).expanduser()
     style = cfg.get("wallpaper_style", "fill")
     api_key = (cfg.get("openai_api_key") or "").strip()
+    llm_expand = bool(cfg.get("llm_expand_enabled", True))
+    chat_model = (cfg.get("openai_chat_model") or DEFAULT_OPENAI_CHAT_MODEL).strip()
     model = (cfg.get("openai_model") or DEFAULT_OPENAI_MODEL).strip()
     size = (cfg.get("openai_size") or DEFAULT_OPENAI_SIZE).strip()
     quality = (cfg.get("openai_quality") or DEFAULT_OPENAI_QUALITY).strip()
@@ -312,7 +362,7 @@ def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
 
     if not api_key:
         return {"ok": False, "error": "OpenAI API Key 为空"}
-    if not prompt:
+    if not user_prompt:
         return {"ok": False, "error": "提示词为空"}
 
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -320,20 +370,41 @@ def run_pipeline(cfg: dict, log: Callable[[str], None] = print) -> dict:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     raw_path = save_dir / f"wallpaper_{ts}__raw.png"
     final_path = save_dir / f"wallpaper_{ts}.png"
+    prompt_path = save_dir / f"wallpaper_{ts}_prompt.txt"
 
     if proxy_url:
         log(f"[pipeline] checking proxy {proxy_url} ...")
         proxy_err = _verify_proxy(proxy_url)
         if proxy_err:
             return {"ok": False, "error": proxy_err}
-        log(f"[pipeline] proxy OK; calling OpenAI {model} "
-            f"(size={size}, quality={quality}, timeout={DEFAULT_OPENAI_TIMEOUT}s) ...")
-    else:
-        log(f"[pipeline] calling OpenAI {model} (size={size}, quality={quality}, "
-            f"timeout={DEFAULT_OPENAI_TIMEOUT}s) ...")
+        log("[pipeline] proxy OK")
+
+    image_prompt = user_prompt
+    if llm_expand:
+        log(f"[pipeline] step 1/2: LLM 扩写提示词 ({chat_model}) ...")
+        log(f"[pipeline] 原始提示词: {user_prompt[:200]}{'...' if len(user_prompt) > 200 else ''}")
+        try:
+            image_prompt = _call_openai_chat(
+                api_key, chat_model, user_prompt, proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": _format_openai_error(exc, proxy_url)}
+        log(f"[pipeline] 扩写后提示词: {image_prompt[:300]}{'...' if len(image_prompt) > 300 else ''}")
+        try:
+            prompt_path.write_text(
+                f"=== 原始提示词 ===\n{user_prompt}\n\n"
+                f"=== LLM 扩写 ({chat_model}) ===\n{image_prompt}\n",
+                encoding="utf-8",
+            )
+            log(f"[pipeline] 提示词已存档: {prompt_path.name}")
+        except Exception as exc:
+            log(f"[pipeline] 提示词存档失败（可忽略）: {exc}")
+
+    log(f"[pipeline] step 2/2: 生图 {model} "
+        f"(size={size}, quality={quality}, timeout={DEFAULT_OPENAI_TIMEOUT}s) ...")
     try:
         raw_bytes = _call_openai_image(
-            api_key, model, prompt, size, quality,
+            api_key, model, image_prompt, size, quality,
             proxy_url=proxy_url,
         )
     except Exception as exc:
@@ -422,7 +493,7 @@ class TrayApp:
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} 配置")
-        self.root.geometry("640x860")
+        self.root.geometry("640x920")
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
 
         self._build_ui()
@@ -463,7 +534,7 @@ class TrayApp:
         ).pack(anchor=tk.W, padx=12)
 
         # prompt
-        ttk.Label(frm, text="提示词").pack(anchor=tk.W, **pad)
+        ttk.Label(frm, text="提示词（原始意图，将先经 LLM 扩写再生图）").pack(anchor=tk.W, **pad)
         self.prompt_text = tk.Text(frm, height=6, wrap=tk.WORD)
         self.prompt_text.insert("1.0", self.cfg["prompt"])
         self.prompt_text.pack(fill=tk.BOTH, expand=False, **pad)
@@ -488,7 +559,7 @@ class TrayApp:
         ).pack(fill=tk.X, **pad)
 
         # OpenAI options
-        ai_box = ttk.LabelFrame(frm, text="OpenAI Images API")
+        ai_box = ttk.LabelFrame(frm, text="OpenAI API")
         ai_box.pack(fill=tk.X, padx=12, pady=6)
 
         ttk.Label(ai_box, text="API Key（sk-...，仅本机存储在 %APPDATA%/GptWallpaperTray/config.json）").pack(
@@ -508,9 +579,31 @@ class TrayApp:
             command=self._toggle_key_visibility,
         ).pack(side=tk.LEFT)
 
+        self.llm_expand_var = tk.BooleanVar(value=bool(self.cfg.get("llm_expand_enabled", True)))
+        ttk.Checkbutton(
+            ai_box,
+            text="启用 LLM 扩写提示词（推荐：先经大模型扩写，再原样交给 gpt-image-2 生图）",
+            variable=self.llm_expand_var,
+        ).pack(anchor=tk.W, padx=8, pady=(4, 2))
+
+        row_chat = ttk.Frame(ai_box)
+        row_chat.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Label(row_chat, text="LLM 模型").pack(side=tk.LEFT)
+        self.chat_model_var = tk.StringVar(
+            value=self.cfg.get("openai_chat_model", DEFAULT_OPENAI_CHAT_MODEL)
+        )
+        ttk.Entry(row_chat, textvariable=self.chat_model_var, width=22).pack(
+            side=tk.LEFT, padx=(6, 16)
+        )
+        ttk.Label(
+            row_chat,
+            text="如 gpt-4.1 / gpt-4o / gpt-4.1-mini",
+            foreground="#666",
+        ).pack(side=tk.LEFT)
+
         row_m = ttk.Frame(ai_box)
         row_m.pack(fill=tk.X, padx=8, pady=4)
-        ttk.Label(row_m, text="模型").pack(side=tk.LEFT)
+        ttk.Label(row_m, text="生图模型").pack(side=tk.LEFT)
         self.model_var = tk.StringVar(value=self.cfg.get("openai_model", DEFAULT_OPENAI_MODEL))
         ttk.Entry(row_m, textvariable=self.model_var, width=20).pack(
             side=tk.LEFT, padx=(6, 16)
@@ -634,6 +727,8 @@ class TrayApp:
             "save_dir": self.save_dir_var.get().strip(),
             "wallpaper_style": self.style_var.get().strip() or "fill",
             "openai_api_key": self.api_key_var.get().strip(),
+            "llm_expand_enabled": bool(self.llm_expand_var.get()),
+            "openai_chat_model": self.chat_model_var.get().strip() or DEFAULT_OPENAI_CHAT_MODEL,
             "openai_model": self.model_var.get().strip() or DEFAULT_OPENAI_MODEL,
             "openai_size": self.size_var.get().strip() or DEFAULT_OPENAI_SIZE,
             "openai_quality": self.quality_var.get().strip() or DEFAULT_OPENAI_QUALITY,
@@ -658,6 +753,9 @@ class TrayApp:
             return
         if not new_cfg["openai_api_key"]:
             messagebox.showerror("OpenAI API Key 为空", "请填写 OpenAI API Key")
+            return
+        if new_cfg["llm_expand_enabled"] and not new_cfg["openai_chat_model"]:
+            messagebox.showerror("LLM 模型为空", "启用扩写时请填写 LLM 模型名")
             return
         if new_cfg["openai_size"] not in OPENAI_SIZES:
             messagebox.showerror("尺寸不合法", f"请选择 {OPENAI_SIZES} 之一")
